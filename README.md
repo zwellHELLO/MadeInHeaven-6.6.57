@@ -36,6 +36,7 @@ su -c 'sh /sdcard/Download/MadeInHeaven-6.6.57.sh'
 
 ## 已知限制
 
-- `native_handoff` 尚未适配 6.6 结构布局（日志 `-80`），卸载模块时加速产生的时间偏移会回退；建议先恢复 1x 再卸载。
+- `native_handoff` 已适配 6.6：卸载时会自动把加速偏移合并回内核时间，不会再时间回退或触发 system_server 崩溃/软重启；仍建议先恢复 1x 再卸载。
+- 默认“伪装时间关闭”时系统真实时间保持 1x，HTTPS 证书校验正常；开启“伪装时间”后真实时间也会随倍率加速，长时间高倍率运行可能因日期偏离证书有效期导致 HTTPS 校验失败。
 - 音频 HAL 后端进程名在 Android 15 变为 `...-aidl.mediatek`，原预编译 loader 仅识别旧名（`audio_backends=0`），但 audioserver 侧音频变速正常。
 - 本适配版基于原项目 GPL-2.0 源码修改，再分发请保留原项目 LICENSE 与署名。
