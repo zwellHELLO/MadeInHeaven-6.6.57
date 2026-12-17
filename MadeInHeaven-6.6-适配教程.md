@@ -119,7 +119,7 @@ su -c 'echo 2 > /proc/sys/kernel/kptr_restrict'
 | `src/kernel/device_compat.h` | timerfd、evdev 输入事件 |
 | `src/kernel/display_compat.h` | SurfaceFlinger/HWC 刷新补偿 |
 | `src/kernel/audio_service_compat.h` | 音频服务状态 |
-| `src/kernel/native_handoff.h` | 卸载时把时间折叠回内核（本机未适配成功） |
+| `src/kernel/native_handoff.h` | 卸载时把时间偏移折叠回内核（6.6 已适配） |
 | `src/ui/` / `src/audio/` / `src/loader/` | 悬浮窗、音频变速、用户态注入器 |
 
 适配新内核时，建议**复制一份源码改**，保留原版作对照。
@@ -299,17 +299,24 @@ cat /dev/madeinheaven
   su -c 'for p in $(pidof surfaceflinger) $(pidof audioserver) $(pidof android.hardware.graphics.composer@3.3-service); do echo -n "$p: "; cat /proc/$p/comm; done'
   ```
 
-### 4.3 native_handoff（可选、本机未完成）
+### 4.3 native_handoff（6.6 适配，已修复卸载软重启）
 
-`native_handoff.h` 里手工镜像了 `tk_core`/`hrtimer_bases`/`tick_cpu_sched`/`tick_cpu_device`/`alarm_bases` 等布局，并在启动时用 `kallsyms_lookup_size_offset()` 校验大小。6.6 上校验失败日志：
+`native_handoff.h` 手工镜像了 `tk_core`/`hrtimer_bases`/`tick_cpu_sched`/`tick_cpu_device`/`alarm_bases` 等布局，启动时用 `kallsyms_lookup_size_offset()` 校验大小。6.6 的主要差异：
+
+- 6.6 的 `struct tick_sched` 大小是 240 字节，旧 5.10 手工结构是 232 字节，字段顺序也不同；要按 6.6 `kernel/time/tick-sched.h` 重写 `cm_native_tick_sched`，并把 `tick->timer` 改为 `tick->sched_timer`。
+- 6.6 开 KCFI 且 LTO_NONE 时没有 `hrtimer_nanosleep_restart.cfi_jt` 符号，lookup 返回 0；比较 restart 时必须加 `restart && ...`，否则 `restart_block.fn == 0` 的任务会被误判并改坏其 restart_block。
+- 其余已验证大小匹配：`tk_core=288`、`hrtimer_bases=576`、`tick_cpu_device=16`、`alarm_bases=96`、`__per_cpu_offset=256`。
+
+修复后日志：
 ```
-madeinheaven: native layout mismatch core=288 hrtimer=576 tick=232 device=16 alarm=96
-madeinheaven: native handoff prepare=-80
+madeinheaven: native handoff prepare=0
+madeinheaven: native handoff apply=0 result=0 delta=0 points=2105 timers=924 alarms=5 timerfds=76 stage=4000
+madeinheaven: native handoff apply=1 result=0 delta=991095615 points=1991 timers=872 alarms=5 timerfds=63 stage=4000
 ```
-`-80 = -ELIBBAD`。这不会阻止模块加载和加速；限制是**卸载模块时不能把虚拟时间差折叠回内核**，卸载后时钟会回退。想完整适配：
-- 对照目标内核源码重新定义这些结构体布局，让 `sizeof()` 与内核实际符号大小一致；
-- 处理 KCFI 无 LTO 时 `hrtimer_nanosleep_restart.cfi_jt` 符号不存在（本机会把 lookup 返回 0，比较逻辑可兼容）；
-- 重点测试卸载/热替换行为，出错可能导致系统时间跳变或死锁。
+
+`handoff check` 命令可以做 apply=0 的 dry-run 校验；实际卸载（`apply=1`）会把累积的时间偏移折回内核 timekeeper，并同步 hrtimer/alarm/timerfd/restart_block，保持单调时间和真实时间连续。修复前若 offset 较大，卸载瞬间时间回退会让 AppOps 计算出负数时长（`Invalid @IntRange(from = -1)`），导致 system_server 崩溃软重启；修复后实测卸载后 system_server PID 不变、无 FATAL 日志、时间连续。
+
+仍建议在目标内核上用 `handoff check` 先 dry-run，再测试实际卸载；结构体布局若再有变化可能造成时间跳变或死锁。
 
 ### 4.4 其他符号可用性
 
@@ -433,14 +440,19 @@ print(r, ctypes.get_errno())
    os.close(fd)
    ```
    之后状态应为 `timerfd_layout_valid=1`；否则 `rate 2 1` 会返回 `-EAGAIN`（本机最初就是没触发过 gettime 导致设置倍率失败）。
-3. 测试 2x（用 `/proc/uptime` 当物理时间参考）：
+3. 先 dry-run 测试卸载时间衔接：
+   ```sh
+   # 加速产生一点 offset 后执行，应返回成功且日志 stage=4000
+   su -c 'python3 -c "open(\"/dev/madeinheaven\",\"w\").write(\"handoff check\")"'
+   ```
+4. 测试 2x（用 `/proc/uptime` 当物理时间参考）：
    ```sh
    su -c 'python3 -c "open(\"/dev/madeinheaven\",\"w\").write(\"rate 2 1\\n\")"'
    # Python: 读 /proc/uptime 和 time.monotonic_ns() 前后差值，比例应为 2
    su -c 'python3 -c "open(\"/dev/madeinheaven\",\"w\").write(\"restore\\n\")"'
    ```
    （也可以直接用 `printf ... | tee /dev/madeinheaven`，注意不要写成重定向覆盖设备的危险形式。）
-4. 卸载：
+5. 卸载：
    ```sh
    su -c 'rmmod madeinheaven'
    # 或 /dev/madeinheaven-ui-loader-104 unload（带 UI/音频时）
@@ -570,7 +582,8 @@ exec /dev/madeinheaven-ui-loader-104 unload
 | 设置倍率返回 `-EAGAIN (11)` | 状态里 `timerfd_layout_valid=0` 或 `coarse_valid=0`；触发一次 timerfd_settime/gettime（见 6.2） |
 | 启动卡“执行中”约 60 秒超时 | UI 注入失败；查 `/dev/madeinheaven-ui-helper.log`、`logcat -d -s MadeInHeavenUI`；若 `physical thread: -2`，通常是模块未加载时跑过 unload/UI 脏状态，执行 `helper stop` 再 `helper start` 复位 |
 | HWC `display_hwc_pid=0`、`refresh on` 返回 `ESRCH` | 目标 Android 的 composer 进程 comm 名字变了；按 `/proc/*/comm` 匹配新名字（本机 `composer@3.3-se`） |
-| 卸载时日志 `native handoff prepare=-80` | native_handoff 结构布局未适配；不影响基本加速，但卸载会回退加速的时间；按第 4.3 节移植 |
+| 卸载时日志 `native handoff prepare=-80` | 手工镜像结构大小与目标内核不一致；用 kallsyms_lookup_size_offset 对比 live 大小（本机是 tick_sched 232 vs 240），按第 4.3 节更新布局 |
+| 卸载后 system_server 崩溃，提示 `AppOpsManager$NoteOpEvent Invalid @IntRange(from=-1)` | native_handoff 未生效导致卸载时间回退；修复 native_handoff 并用 `handoff check` dry-run 验证 |
 | 音频 `audio_backends=0` | Android 15 音频 HAL 服务名变成 `...-aidl.mediatek`，原预编译 loader 仍找旧名；audioserver 侧变速正常，可自行重编 loader 或内核自动发现后端进程 |
 
 ---
